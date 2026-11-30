@@ -395,12 +395,14 @@ def test_the_permit_cache_evicts_the_least_recently_used():
     generation = cache.generation()
     for key, at in (("a", 1), ("b", 2), ("c", 3)):
         cache.put(key, generation, permit, at)
-    assert cache.get("a", 4) is not None
-    cache.put("d", generation, permit, 5)
-    assert cache.keys() == ["c", "a", "d"]
+    assert cache.get("a", 4) is not None  # a is now the most recently used
+    cache.put("d", generation, permit, 5)  # evicts b, the least recently used
+    assert len(cache) == 3
     assert cache.get("b", 6) is None
-    cache.put("e", generation, permit, 7)
-    assert cache.keys() == ["a", "d", "e"]
+    cache.put("e", generation, permit, 7)  # evicts c
+    assert cache.get("c", 8) is None
+    for key in ("a", "d", "e"):
+        assert cache.get(key, 9) is not None
 
 
 def test_the_permit_cache_drops_expired_permits_on_read_and_in_a_sweep():
@@ -418,7 +420,8 @@ def test_the_permit_cache_drops_expired_permits_on_read_and_in_a_sweep():
     cache.put("d", generation, permit, 10_000_100)
     # an insert a lifetime after the last sweep sweeps again
     cache.put("e", generation, permit, 20_000_000)
-    assert cache.keys() == ["e"]
+    assert len(cache) == 1
+    assert cache.get("e", 20_000_001) is not None
 
 
 def test_the_permit_cache_refuses_a_put_from_before_a_clear():

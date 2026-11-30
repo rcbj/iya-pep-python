@@ -74,11 +74,6 @@ class PermitCache:
         with self._lock:
             self._sweep_locked(now_ns)
 
-    def keys(self) -> list[str]:
-        """The keys from least to most recently used, for tests."""
-        with self._lock:
-            return list(self._entries.keys())
-
     def __len__(self) -> int:
         with self._lock:
             return len(self._entries)
