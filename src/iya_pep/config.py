@@ -16,11 +16,13 @@ DEFAULT_FALLBACK_POLL_MS = 300_000
 DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000
 DEFAULT_TIMEOUT_MS = 10_000
 MAX_PERMIT_CACHE_MS = 60_000
+DEFAULT_PERMIT_CACHE_MAX_ENTRIES = 10_000
+MAX_PERMIT_CACHE_MAX_ENTRIES = 1_000_000
 
 _KNOWN = {
     "name", "mode", "assertionKey", "clientId", "pdpUrl", "application",
     "pollIntervalMs", "fallbackPollMs", "heartbeatIntervalMs", "decisionRecords",
-    "permitCacheMs", "signals", "supportedObligations", "tlsCa", "timeoutMs",
+    "permitCacheMs", "permitCacheMaxEntries", "signals", "supportedObligations", "tlsCa", "timeoutMs",
 }
 
 
@@ -37,6 +39,7 @@ class PepConfig:
         self.heartbeat_interval_ms = DEFAULT_HEARTBEAT_INTERVAL_MS
         self.decision_records = True
         self.permit_cache_ms = 0
+        self.permit_cache_max_entries = DEFAULT_PERMIT_CACHE_MAX_ENTRIES
         self.signals = False
         self.supported_obligations: list[str] = []
         self.tls_ca = ""
@@ -63,6 +66,7 @@ class PepConfig:
         config.heartbeat_interval_ms = _number(section, "heartbeatIntervalMs", DEFAULT_HEARTBEAT_INTERVAL_MS)
         config.decision_records = _flag(section, "decisionRecords", True)
         config.permit_cache_ms = _number(section, "permitCacheMs", 0)
+        config.permit_cache_max_entries = _number(section, "permitCacheMaxEntries", DEFAULT_PERMIT_CACHE_MAX_ENTRIES)
         config.signals = _flag(section, "signals", False)
         config.supported_obligations = _obligations(section.get("supportedObligations"))
         config.tls_ca = _text(section, "tlsCa", "")
@@ -87,6 +91,13 @@ class PepConfig:
         _check_interval("timeoutMs", self.timeout_ms, 100)
         if self.permit_cache_ms > MAX_PERMIT_CACHE_MS:
             raise PepException("config", "pep.permitCacheMs must be at most " + str(MAX_PERMIT_CACHE_MS))
+        if (
+            not isinstance(self.permit_cache_max_entries, int)
+            or isinstance(self.permit_cache_max_entries, bool)
+            or self.permit_cache_max_entries < 1
+            or self.permit_cache_max_entries > MAX_PERMIT_CACHE_MAX_ENTRIES
+        ):
+            raise PepException("config", "pep.permitCacheMaxEntries must be from 1 to " + str(MAX_PERMIT_CACHE_MAX_ENTRIES))
         if self.permit_cache_ms > 0 and self.mode is Mode.LOCAL:
             raise PepException("config", "pep.permitCacheMs is for central mode; a local PEP decides in process")
 

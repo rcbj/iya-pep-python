@@ -31,7 +31,7 @@ pep.stop()
 
 - **The subject** is a claims map the host library builds from its own sign-in. Only the claims the realm's catalogue declares are sent, because the service refuses an evaluation that names any other.
 - **`decide` never fails, and every failure is a 403.** No policy held yet, a service that cannot be reached or answers badly, an engine fault, or a failure while deciding is `Unavailable`, never a Permit. `Decision.http_status()` is 403 for it as for a Deny (200 only for a Permit). A missing attribute is a Deny. A processing or syntax error is `Unavailable`. An obligation the host did not declare turns a Permit into a Deny.
-- **A cached Permit does not outlive an outage.** In `central` mode with `permitCacheMs`, a failed evaluation or a failed heartbeat drops every cached Permit, and none is served until the service answers an evaluation again.
+- **A cached Permit does not outlive an outage or a policy change.** In `central` mode with `permitCacheMs`, a failed evaluation, a failed heartbeat or a `pep-policies-changed` event drops every cached Permit, and none is served until the service answers an evaluation again. A Permit asked for before the drop and answered after it is not cached. The cache is a least-recently-used cache of at most `permitCacheMaxEntries` Permits; an expired Permit is dropped when read, and by a sweep on the worker's tick and at most once per `permitCacheMs` on an insert.
 - **Obligations:** a Permit carries only obligations of the types named in `supportedObligations`. Anything else turns the Permit into a Deny.
 
 ## The PEP's credential
@@ -57,6 +57,7 @@ The key is certified, and the PEP bound to its application, with iya-sts's `issu
 | `heartbeatIntervalMs` | 30000 | 1000 to 86400000. |
 | `decisionRecords` | true | `local`: each decision is sent to the service's audit log. |
 | `permitCacheMs` | 0 | `central` only; at most 60000. |
+| `permitCacheMaxEntries` | 10000 | The most Permits the `central` cache holds, from 1 to 1000000. Over the cap the least recently used Permit is evicted; expired Permits are dropped when read and swept on an insert and on the PEP's tick. |
 | `signals` | false | The host hands over `pep-policies-changed` events. |
 | `supportedObligations` | [] | Obligation types the application discharges. |
 | `tlsCa` | | PEM trust anchors for the service. |
@@ -80,15 +81,23 @@ if mine is None or pep.key_thumbprint() is None or mine == pep.key_thumbprint():
 
 A `None` thumbprint is not "different": treat it as a configuration error, so the check fails closed.
 
+## Thread safety
+
+- **One `Pep` is shared by every request thread.** `decide`, `decide_async`, `on_policy_event`, `set_event_stream`, `pull_now`, `status`, `key_thumbprint` and `reload_key` may be called from any number of threads at once, and `start`, `stop` and `close` may race them and each other.
+- **`start` and `stop` are serialised.** A `stop` racing a `start` ends with one worker or none, never two, and never hangs: each worker has a stop event of its own, and `stop` waits for it at most `5 s + 4 × timeoutMs`. A worker still inside a network call after that ends on its own once the call returns.
+- **One pull at a time.** The worker's pulls and `pull_now()` are serialised, so an older answer is never installed over a newer one.
+- **A `Decision`, `Subject`, `Access` or `PepConfig` belongs to its caller.** The PEP copies what it caches. Do not change a `PepConfig` after `Pep.create`.
+- **`decide_async` runs on the event loop's default executor** (`asyncio.to_thread`), so the number of decisions in flight at once is bounded by that executor's thread count. A host that needs more sets its own with `loop.set_default_executor`.
+
 ## Async
 
-`start_async()`, `decide_async(subject, access)` and `stop_async()` are coroutines for an asyncio host, matching Rust's `tokio` feature. The control plane's HTTP client is synchronous (urllib), so each one runs the blocking call with `asyncio.to_thread`, as Rust runs it with `spawn_blocking`. The event loop is never blocked. `decide_async` never raises for a PEP failure: a call the executor cannot run is `Unavailable`.
+`start_async()`, `decide_async(subject, access)` and `stop_async()` are coroutines for an asyncio host, matching Rust's `tokio` feature. The control plane's HTTP client is synchronous (urllib), so each one runs the blocking call with `asyncio.to_thread`, as Rust runs it with `spawn_blocking`. The event loop is never blocked; the calls run on the loop's default executor, which a host may replace with `loop.set_default_executor`. `decide_async` never raises for a PEP failure: a call the executor cannot run is `Unavailable`.
 
 ## API
 
 Import `iya_pep`. The distribution name is `iya-pep`. Python 3.11.
 
-`Pep.create(config)` reads the configuration and the key and sends nothing. Token renewal is timed on the monotonic clock, so a wall-clock step neither expires a token early nor keeps one past its life. `start()` registers and pulls before it returns, then keeps a daemon thread. `stop()` ends that thread and sends queued decision records once more. `decide(subject, access)` returns a `Decision` and does not raise for a PEP failure. `on_policy_event(payload)` hands over a verified `pep-policies-changed` event; an event naming another PEP is ignored, and a matching event drops cached Permits and pulls. `set_event_stream(state)` tells the heartbeat what the host's signal stream can deliver (`EventStream.NONE`, `REQUESTED`, `EXCLUDED`, or `DOWN`). `pull_now()` pulls and waits. `status()` returns a `Status` with no secret. `key_thumbprint()` is the RFC 7638 thumbprint. `reload_key()` returns whether the key material changed. The package also exports `jwk_thumbprint(jwk)` and `pem_thumbprint(pem)`, the RFC 7638 thumbprints of a public JWK (EC, RSA or OKP) and of a PEM private key's public half, each `None` for a key it cannot read, so a library compares its own keys with the PEP's.
+`Pep.create(config)` reads the configuration and the key and sends nothing. Token renewal is timed on the monotonic clock, so a wall-clock step neither expires a token early nor keeps one past its life. `start()` registers and pulls before it returns, then keeps a daemon thread. `stop()` ends that thread and sends queued decision records once more; it may be called from any thread, and races with `start()` are safe. `decide(subject, access)` returns a `Decision` and does not raise for a PEP failure. `on_policy_event(payload)` hands over a verified `pep-policies-changed` event; an event naming another PEP is ignored, and a matching event drops cached Permits and pulls. `set_event_stream(state)` tells the heartbeat what the host's signal stream can deliver (`EventStream.NONE`, `REQUESTED`, `EXCLUDED`, or `DOWN`). `pull_now()` pulls and waits. `status()` returns a `Status` with no secret. `key_thumbprint()` is the RFC 7638 thumbprint. `reload_key()` returns whether the key material changed. The package also exports `jwk_thumbprint(jwk)` and `pem_thumbprint(pem)`, the RFC 7638 thumbprints of a public JWK (EC, RSA or OKP) and of a PEM private key's public half, each `None` for a key it cannot read, so a library compares its own keys with the PEP's.
 
 `Decision.kind()` is `Kind.PERMIT`, `Kind.DENY`, or `Kind.UNAVAILABLE`. `http_status()` is 200 only for a Permit. `why()` explains a Deny or an Unavailable. `obligations()` and `advice()` are lists of `Obligation` (`id`, `kind`, `properties`) and are empty unless the decision is a Permit. `is_permit()` is the same test as the status.
 
@@ -99,6 +108,8 @@ Import `iya_pep`. The distribution name is `iya-pep`. Python 3.11.
 ```sh
 docker build --target test .
 ```
+
+`tests/test_concurrency.py` is the concurrency suite: barrier-started threads over many rounds for parallel decides for different subjects in both modes, a policy event and an outage during a central evaluation, concurrent pulls, `start`/`stop` races, and the bounded Permit cache.
 
 Do not run pytest on the host. The image is `python:3.11-slim`.
 
