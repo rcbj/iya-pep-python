@@ -102,14 +102,14 @@ class Credential:
                 return held
             with self._token_lock:
                 refused = self._refused[audience.index()]
-                if refused is not None and time.time() < refused.until:
+                if refused is not None and time.monotonic() < refused.until:
                     raise PepException("refused", refused.why)
             try:
                 fetched = self._fetch(audience)
             except PepException as error:
                 if error.code() == "refused":
                     with self._token_lock:
-                        self._refused[audience.index()] = _Refused(time.time() + _REFUSED_HOLD_S, error.detail())
+                        self._refused[audience.index()] = _Refused(time.monotonic() + _REFUSED_HOLD_S, error.detail())
                 raise
             with self._token_lock:
                 self._tokens[audience.index()] = fetched
@@ -183,12 +183,12 @@ class Credential:
                 if is_integral(expires) and expires >= 0:
                     expires_in = expires
             life = max(0, expires_in - _RENEW_BEFORE_S)
-            return _Held(value, time.time() + life)
+            return _Held(value, time.monotonic() + life)
 
     def _fresh(self, audience: Audience) -> str | None:
         with self._token_lock:
             held = self._tokens[audience.index()]
-            if held is not None and time.time() < held.renew_at:
+            if held is not None and time.monotonic() < held.renew_at:
                 return held.value
             return None
 

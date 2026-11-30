@@ -42,13 +42,53 @@ The key is certified, and the PEP bound to its application, with iya-sts's `issu
 
 ## Configuration
 
-`PepConfig.from_json` reads a library's `pep` section. Members and defaults match the Rust and Java packages: `name` and `assertionKey` are required, `mode` defaults to `local`, `clientId` defaults to `sts-remote-pep`, `pollIntervalMs` 15000, `fallbackPollMs` 300000, `heartbeatIntervalMs` 30000, `decisionRecords` true, `permitCacheMs` 0, `signals` false, `timeoutMs` 10000. An unknown member is refused. JSON keys stay camelCase.
+`PepConfig.from_json(section, default_pdp_url, default_application)` reads a library's `pep` section. JSON members are camelCase, and an unknown member is refused. A number must be a JSON integer: `15000.0` is refused, as Rust refuses it.
+
+| Member | Default | |
+|---|---|---|
+| `name` | (required) | The PEP's service account: 1 to 128 characters of `[A-Za-z0-9._-]`. |
+| `mode` | `local` | `local` (pull the bound application's policies and decide in process) or `central` (ask the service for every decision). |
+| `assertionKey` | (required) | The path of the PEP's private key, in PEM. |
+| `clientId` | `sts-remote-pep` | |
+| `pdpUrl` | the library's issuer | The service, with `/realm/<id>`. An http(s) URL without a query. |
+| `application` | the library's client | The application the PEP is bound to. |
+| `pollIntervalMs` | 15000 | `local` without a signal stream. 1000 to 86400000. |
+| `fallbackPollMs` | 300000 | `local` with one. 1000 to 86400000. |
+| `heartbeatIntervalMs` | 30000 | 1000 to 86400000. |
+| `decisionRecords` | true | `local`: each decision is sent to the service's audit log. |
+| `permitCacheMs` | 0 | `central` only; at most 60000. |
+| `signals` | false | The host hands over `pep-policies-changed` events. |
+| `supportedObligations` | [] | Obligation types the application discharges. |
+| `tlsCa` | | PEM trust anchors for the service. |
+| `timeoutMs` | 10000 | 100 to 86400000. |
+
+## The thumbprint helpers
+
+A library must refuse a configuration where the PEP's key is one of its own. The package gives it the RFC 7638 thumbprints to compare:
+
+- `pep.key_thumbprint()`: the PEP's own key.
+- `jwk_thumbprint(jwk)`: a public JWK (EC, RSA or OKP), as a dict. `None` for one it cannot read.
+- `pem_thumbprint(pem)`: the public half of a PEM private key (EC or RSA). `None` for one it cannot read.
+
+```python
+from iya_pep import pem_thumbprint
+
+mine = pem_thumbprint(open(app_key_path).read())
+if mine is None or pep.key_thumbprint() is None or mine == pep.key_thumbprint():
+    raise ValueError("pep.assertionKey must be a key of the PEP's own")
+```
+
+A `None` thumbprint is not "different": treat it as a configuration error, so the check fails closed.
+
+## Async
+
+`start_async()`, `decide_async(subject, access)` and `stop_async()` are coroutines for an asyncio host, matching Rust's `tokio` feature. The control plane's HTTP client is synchronous (urllib), so each one runs the blocking call with `asyncio.to_thread`, as Rust runs it with `spawn_blocking`. The event loop is never blocked. `decide_async` never raises for a PEP failure: a call the executor cannot run is `Unavailable`.
 
 ## API
 
 Import `iya_pep`. The distribution name is `iya-pep`. Python 3.11.
 
-`Pep.create(config)` reads the configuration and the key and sends nothing. `start()` registers and pulls before it returns, then keeps a daemon thread. `stop()` ends that thread and sends queued decision records once more. `decide(subject, access)` returns a `Decision` and does not raise for a PEP failure. `on_policy_event(payload)` hands over a verified `pep-policies-changed` event; an event naming another PEP is ignored, and a matching event drops cached Permits and pulls. `set_event_stream(state)` tells the heartbeat what the host's signal stream can deliver (`EventStream.NONE`, `REQUESTED`, `EXCLUDED`, or `DOWN`). `pull_now()` pulls and waits. `status()` returns a `Status` with no secret. `key_thumbprint()` is the RFC 7638 thumbprint. `reload_key()` returns whether the key material changed. The package also exports `jwk_thumbprint(jwk)` and `pem_thumbprint(pem)`, the RFC 7638 thumbprints of a public JWK (EC, RSA or OKP) and of a PEM private key's public half, each `None` for a key it cannot read, so a library compares its own keys with the PEP's.
+`Pep.create(config)` reads the configuration and the key and sends nothing. Token renewal is timed on the monotonic clock, so a wall-clock step neither expires a token early nor keeps one past its life. `start()` registers and pulls before it returns, then keeps a daemon thread. `stop()` ends that thread and sends queued decision records once more. `decide(subject, access)` returns a `Decision` and does not raise for a PEP failure. `on_policy_event(payload)` hands over a verified `pep-policies-changed` event; an event naming another PEP is ignored, and a matching event drops cached Permits and pulls. `set_event_stream(state)` tells the heartbeat what the host's signal stream can deliver (`EventStream.NONE`, `REQUESTED`, `EXCLUDED`, or `DOWN`). `pull_now()` pulls and waits. `status()` returns a `Status` with no secret. `key_thumbprint()` is the RFC 7638 thumbprint. `reload_key()` returns whether the key material changed. The package also exports `jwk_thumbprint(jwk)` and `pem_thumbprint(pem)`, the RFC 7638 thumbprints of a public JWK (EC, RSA or OKP) and of a PEM private key's public half, each `None` for a key it cannot read, so a library compares its own keys with the PEP's.
 
 `Decision.kind()` is `Kind.PERMIT`, `Kind.DENY`, or `Kind.UNAVAILABLE`. `http_status()` is 200 only for a Permit. `why()` explains a Deny or an Unavailable. `obligations()` and `advice()` are lists of `Obligation` (`id`, `kind`, `properties`) and are empty unless the decision is a Permit. `is_permit()` is the same test as the status.
 
