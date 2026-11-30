@@ -7,7 +7,7 @@ from __future__ import annotations
 from urllib.parse import urlsplit
 
 from iya_pep.errors import PepException
-from iya_pep.jsonutil import is_array, is_bool, is_integral, is_number, is_object, is_text
+from iya_pep.jsonutil import is_array, is_bool, is_integral, is_object, is_text
 from iya_pep.mode import Mode
 
 DEFAULT_CLIENT_ID = "sts-remote-pep"
@@ -149,13 +149,9 @@ def _number(section: dict, key: str, fallback: int) -> int:
     if key not in section or section[key] is None:
         return fallback
     value = section[key]
-    if not is_number(value):
-        raise PepException("config", "pep." + key + " must be a non-negative integer")
-    if is_integral(value):
-        if value < 0 or value > 9_223_372_036_854_775_807:
-            raise PepException("config", "pep." + key + " must be a non-negative integer")
-        return int(value)
-    if value != value or value < 0 or value > 9_223_372_036_854_775_807 or value != round(value):
+    # Only a JSON integer: 15000.0 is refused, as Rust's Value::as_u64 refuses
+    # every JSON float, integral or not.
+    if not is_integral(value) or value < 0 or value > 9_223_372_036_854_775_807:
         raise PepException("config", "pep." + key + " must be a non-negative integer")
     return int(value)
 

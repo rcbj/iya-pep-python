@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from datetime import datetime, timezone
@@ -129,6 +130,35 @@ class Pep:
         else:
             self._counters.inc("unavailable")
         return decision
+
+    # The asyncio API. The control plane's HTTP client is synchronous
+    # (urllib), so each call runs the blocking call on the default executor
+    # with asyncio.to_thread, as Rust's tokio feature runs it with
+    # spawn_blocking (pep.rs async_api). The event loop is never blocked: a
+    # central decision is a network call, and a local one may ask the PIP.
+
+    async def start_async(self) -> None:
+        """start(), off the event loop's thread."""
+        await asyncio.to_thread(self.start)
+
+    async def decide_async(self, subject: Subject, access: Access) -> Decision:
+        """decide(), off the event loop's thread. Never raises for a PEP
+        failure: a call that cannot be run on the executor is Unavailable."""
+        try:
+            return await asyncio.to_thread(self.decide, subject, access)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            return Decision.unavailable("the blocking call did not complete: " + str(error))
+
+    async def stop_async(self) -> None:
+        """stop(), off the event loop's thread."""
+        try:
+            await asyncio.to_thread(self.stop)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
     def on_policy_event(self, payload) -> bool:
         if is_object(payload):
