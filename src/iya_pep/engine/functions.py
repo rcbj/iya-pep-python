@@ -12,7 +12,7 @@ from typing import Callable
 
 from iya_pep.engine.model import FAMILY, Indet, Type
 from iya_pep.engine import values as V
-from iya_pep.engine.xsd_regex import compile_xsd, matches
+from iya_pep.engine.xsd_regex import RegexTimeout, compile_xsd, matches
 
 
 class Kind(Enum):
@@ -651,15 +651,18 @@ def call(func: Func, args: list[Bag]) -> Bag:
         subject = V.write(func.type, args[1].single())
         if subject is None:
             raise Indet.processing("the value is not of the type")
-        if func.pattern_kind is PatternKind.READY:
-            matched = matches(func.pattern, subject)
-        elif func.pattern_kind is PatternKind.INVALID:
+        if func.pattern_kind is PatternKind.INVALID:
             raise Indet.processing("the regular expression is refused or invalid")
+        if func.pattern_kind is PatternKind.READY:
+            compiled = func.pattern
         else:
             compiled = compile_xsd(source)
             if compiled is None:
                 raise Indet.processing("the regular expression is refused or invalid")
+        try:
             matched = matches(compiled, subject)
+        except RegexTimeout:
+            raise Indet.processing("the regular expression ran too long") from None
         return Bag.bool_(matched)
     if k is Kind.RFC822_NAME_MATCH:
         _arity(args, 2)
