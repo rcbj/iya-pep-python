@@ -22,6 +22,7 @@ from iya_pep.jsonutil import dumps, is_array, is_bool, is_object, is_text
 from iya_pep.local import Held, decide as local_decide, pull as local_pull
 from iya_pep.mode import Mode
 from iya_pep.obligation import Obligation
+from iya_pep.permit_cache import PermitCache
 from iya_pep.records import Records
 from iya_pep.signing import random_id
 from iya_pep.status import Status
@@ -51,8 +52,7 @@ class Pep:
         self._stream_lock = threading.Lock()
         self._event_stream = EventStream.DOWN if config.signals else EventStream.NONE
         self._wake = _Wake()
-        self._permits_lock = threading.Lock()
-        self._permits: dict[str, _CachedPermit] = {}
+        self._permits = PermitCache(lambda: self._config.permit_cache_max_entries, lambda: self._config.permit_cache_ms)
         self._roots_lock = threading.Lock()
         self._catalogue_token = ""
         self._subject_roots: set[str] = set()
@@ -60,8 +60,17 @@ class Pep:
         self._identity = ""
         self._held_lock = threading.Lock()
         self._held: Held | None = None
+        # One pull at a time, the worker's and pull_now()'s alike, so a pull
+        # that started earlier can never install its older answer over a
+        # newer one.
+        self._pull_lock = threading.Lock()
+        # start() and stop() hold _lifecycle for their whole run, so they
+        # never interleave; _worker_lock guards only the reference that
+        # status() reads, so status() never waits on a join.
+        self._lifecycle = threading.Lock()
         self._worker_lock = threading.Lock()
         self._worker: threading.Thread | None = None
+        self._worker_stop: threading.Event | None = None
 
     @staticmethod
     def create(config: PepConfig | None) -> "Pep":
@@ -81,32 +90,50 @@ class Pep:
         return self._credential.reload_key()
 
     def start(self) -> None:
-        with self._worker_lock:
-            if self._worker is not None:
-                return
-            with self._wake.condition:
-                self._wake.stop = False
+        with self._lifecycle:
+            with self._worker_lock:
+                if self._worker is not None:
+                    return
             with self._timing_lock:
                 self._timing.started = time.monotonic_ns()
             self._register()
             self._pull()
-            thread = threading.Thread(target=self._run, name="iya-pep " + self._config.name, daemon=True)
+            # Each worker has a stop event of its own: a stop() meant for an
+            # earlier worker can never end this one, and this start() can
+            # never un-stop an earlier worker that is still finishing.
+            stopping = threading.Event()
+            thread = threading.Thread(target=self._run, args=(stopping,), name="iya-pep " + self._config.name, daemon=True)
             try:
                 thread.start()
             except RuntimeError as error:
                 raise PepException("config", "the PEP's thread could not start: " + str(error)) from None
-            self._worker = thread
+            with self._worker_lock:
+                self._worker = thread
+                self._worker_stop = stopping
 
     def stop(self) -> None:
-        with self._worker_lock:
-            thread = self._worker
-            self._worker = None
-        if thread is None:
-            return
-        with self._wake.condition:
-            self._wake.stop = True
-            self._wake.condition.notify_all()
-        thread.join()
+        with self._lifecycle:
+            with self._worker_lock:
+                thread = self._worker
+                stopping = self._worker_stop
+                self._worker = None
+                self._worker_stop = None
+            if thread is None:
+                return
+            with self._wake.condition:
+                stopping.set()
+                self._wake.condition.notify_all()
+            if thread is threading.current_thread():
+                return
+            # The worker may be inside a network call when asked to stop;
+            # each is bounded by timeoutMs, and a tick makes at most a few.
+            # A join that still times out leaves a daemon thread whose own
+            # event is set: it ends after its call and touches no later
+            # worker.
+            thread.join(self._join_timeout())
+
+    def _join_timeout(self) -> float:
+        return 5.0 + 4 * self._config.timeout_ms / 1000.0
 
     def close(self) -> None:
         self.stop()
@@ -169,8 +196,7 @@ class Pep:
         self._counters.inc("events_received")
         with self._timing_lock:
             self._timing.last_event = time.monotonic_ns()
-        with self._permits_lock:
-            self._permits.clear()
+        self._permits.clear()
         with self._wake.condition:
             self._wake.pull = True
             self._wake.condition.notify_all()
@@ -181,6 +207,7 @@ class Pep:
             self._event_stream = EventStream.NONE if state is None else state
 
     def pull_now(self) -> None:
+        """Pulls and waits. Serialised with the worker's own pulls."""
         self._pull_counted()
 
     def status(self) -> Status:
@@ -248,15 +275,14 @@ class Pep:
         status.events_ignored = self._counters.get("events_ignored")
         status.records_shipped = shipped
         status.records_dropped = dropped
-        with self._permits_lock:
-            status.permit_cache_entries = len(self._permits)
+        status.permit_cache_entries = len(self._permits)
         status.permit_cache_hits = self._counters.get("permit_cache_hits")
         total = self._counters.get("decision_micros_total")
         status.mean_decision_micros = 0 if decisions == 0 else total // decisions
         status.max_decision_micros = self._counters.get("decision_micros_max")
         return status
 
-    def _run(self) -> None:
+    def _run(self, stopping: threading.Event) -> None:
         now = time.monotonic_ns()
         next_heartbeat = now
         next_records = now + _RECORDS_NS
@@ -268,12 +294,12 @@ class Pep:
         while True:
             with self._wake.condition:
                 deadline = time.monotonic_ns() + _TICK_NS
-                while not self._wake.stop and not self._wake.pull and time.monotonic_ns() < deadline:
+                while not stopping.is_set() and not self._wake.pull and time.monotonic_ns() < deadline:
                     remain = deadline - time.monotonic_ns()
                     if remain <= 0:
                         break
                     self._wake.condition.wait(remain / 1_000_000_000)
-                if self._wake.stop:
+                if stopping.is_set():
                     break
                 pull_asked = self._wake.pull
                 self._wake.pull = False
@@ -309,6 +335,8 @@ class Pep:
             if now >= next_records:
                 next_records = now + _RECORDS_NS
                 self._ship_records()
+            if self._config.permit_cache_ms > 0:
+                self._permits.sweep(time.monotonic_ns())
             with self._timing_lock:
                 self._timing.next_pull = next_pull
                 self._timing.next_heartbeat = next_heartbeat
@@ -369,8 +397,7 @@ class Pep:
         if self._config.mode is Mode.CENTRAL and self._config.permit_cache_ms > 0:
             with self._flags:
                 self._service_failing = True
-            with self._permits_lock:
-                self._permits.clear()
+            self._permits.clear()
 
     def _heartbeat(self) -> bool:
         url = self._config.base() + "/xacml/pep/heartbeat"
@@ -427,11 +454,12 @@ class Pep:
         return fresh_roots is not None
 
     def _pull_counted(self) -> bool:
-        try:
-            changed = self._pull_result()
-        except PepException:
-            self._counters.inc("pull_failures")
-            raise
+        with self._pull_lock:
+            try:
+                changed = self._pull_result()
+            except PepException:
+                self._counters.inc("pull_failures")
+                raise
         now = time.monotonic_ns()
         self._counters.inc("pulls")
         with self._timing_lock:
@@ -464,17 +492,17 @@ class Pep:
         body = evaluation_body(_declared_only(subject, roots), access, self._config.application, self._config.supported_obligations)
         cache_for = self._config.permit_cache_ms
         cache_key = dumps(body)
+        # Read before the service is asked: a policy event or an outage that
+        # clears the cache while the evaluation is in flight moves the
+        # generation on, and put() then refuses this answer.
+        generation = self._permits.generation()
         with self._flags:
             failing = self._service_failing
         if cache_for > 0 and not failing:
-            with self._permits_lock:
-                cached = self._permits.get(cache_key)
-                if cached is not None:
-                    elapsed = (time.monotonic_ns() - cached.at) // 1_000_000
-                    if elapsed < cache_for:
-                        self._counters.inc("permit_cache_hits")
-                        return cached.decision.copy()
-                    self._permits.pop(cache_key, None)
+            cached = self._permits.get(cache_key, time.monotonic_ns())
+            if cached is not None:
+                self._counters.inc("permit_cache_hits")
+                return cached
         url = self._config.base() + "/access/v1/evaluation"
         try:
             answer = self._credential.call(Audience.ACCESS, "POST", url, "application/json", [], Body.json(body))
@@ -519,8 +547,7 @@ class Pep:
             with self._flags:
                 self._service_failing = False
         if cache_for > 0 and decision.is_permit():
-            with self._permits_lock:
-                self._permits[cache_key] = _CachedPermit(time.monotonic_ns(), decision.copy())
+            self._permits.put(cache_key, generation, decision, time.monotonic_ns())
         return decision
 
     def _decide_local(self, subject: Subject, access: Access) -> Decision:
@@ -657,13 +684,6 @@ class _Wake:
     def __init__(self) -> None:
         self.condition = threading.Condition()
         self.pull = False
-        self.stop = False
-
-
-class _CachedPermit:
-    def __init__(self, at: int, decision: Decision) -> None:
-        self.at = at
-        self.decision = decision
 
 
 Pep.guarded = staticmethod(guarded)
