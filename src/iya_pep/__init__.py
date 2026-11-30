@@ -10,6 +10,7 @@ from iya_pep.events import EventStream
 from iya_pep.mode import Mode
 from iya_pep.obligation import Obligation
 from iya_pep.pep import POLICIES_CHANGED_EVENT, PROTOCOL_VERSION, Pep
+from iya_pep.signing import jwk_thumbprint, pem_thumbprint
 from iya_pep.status import Status
 from iya_pep.subject import Subject
 
@@ -28,4 +29,6 @@ __all__ = [
     "PepException",
     "Status",
     "Subject",
+    "jwk_thumbprint",
+    "pem_thumbprint",
 ]
