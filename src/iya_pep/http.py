@@ -29,6 +29,15 @@ class Answer:
         self.dpop_nonce = ""
         self.www_authenticate = ""
         self.etag = ""
+        self.headers: list[tuple[str, str]] = []
+
+    def header(self, name: str) -> str | None:
+        """The first value of a response header, by name in any case."""
+        wanted = name.lower()
+        for key, value in self.headers:
+            if key.lower() == wanted:
+                return value
+        return None
 
     def json(self):
         from iya_pep.jsonutil import loads
@@ -100,6 +109,7 @@ class HttpClient:
             answer.content_type = response.getheader("content-type") or ""
             answer.dpop_nonce = response.getheader("dpop-nonce") or ""
             answer.etag = response.getheader("etag") or ""
+            answer.headers = list(response.getheaders())
             answer.www_authenticate = ", ".join(value for name, value in response.getheaders() if name.lower() == "www-authenticate")
             raw = response.read(MAX_BODY + 1)
             connection.close()
