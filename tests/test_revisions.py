@@ -14,6 +14,7 @@ import pytest
 
 from iya_pep.access import Access
 from iya_pep.config import PepConfig
+from iya_pep.local import RESTORE_AGREEMENTS
 from iya_pep.mode import Mode
 from iya_pep.pep import Pep
 from iya_pep.subject import Subject
@@ -115,13 +116,13 @@ def test_an_older_revision_is_logged_once(caplog):
         pep = Pep.create(_config(stub, "rev-once"))
         try:
             pep.pull_now()
+            # Fewer than RESTORE_AGREEMENTS, which would adopt it.
             with stub.script.lock:
-                for _ in range(3):
+                for _ in range(RESTORE_AGREEMENTS - 1):
                     stub.script.policy_answers.append(policy_answer("p4", [revised(orders_policy(False), 4)], 4))
             with caplog.at_level(logging.WARNING, logger="iya_pep"):
-                pep.pull_now()
-                pep.pull_now()
-                pep.pull_now()
+                for _ in range(RESTORE_AGREEMENTS - 1):
+                    pep.pull_now()
             assert pep.status().sync_token == "p5"
             logged = [record for record in caplog.records if "older policy set" in record.getMessage()]
             assert len(logged) == 1
@@ -300,6 +301,182 @@ def test_async_the_worker_refuses_an_older_set_after_an_event():
                 await pep.stop_async()
 
         asyncio.run(scenario())
+
+
+# -- the service going back: a restore, a memory store restarting ---------------
+
+
+def _warnings(caplog, text: str) -> list:
+    return [record for record in caplog.records
+            if record.name == "iya_pep" and record.levelno == logging.WARNING and text in record.getMessage()]
+
+
+def test_a_restored_lower_revision_is_refused_then_adopted_after_k_agreeing_answers(caplog):
+    """A database restored from a backup answers an older set under its own
+    token at every poll. Local mode refuses it RESTORE_AGREEMENTS - 1 times,
+    then takes it: the held set, token and revision become the server's."""
+    assert RESTORE_AGREEMENTS == 3
+    with local_stub() as stub:
+        _hold(stub, "p5", True, 5)
+        pep = Pep.create(_config(stub, "rev-restore"))
+        try:
+            pep.pull_now()
+            assert pep.decide(_alice(), _read()).is_permit()
+            _hold(stub, "p2", False, 2)
+            with caplog.at_level(logging.WARNING, logger="iya_pep"):
+                for _ in range(RESTORE_AGREEMENTS - 1):
+                    pep.pull_now()
+                    status = pep.status()
+                    assert status.policy_revision == 5
+                    assert status.sync_token == "p5"
+                    assert status.pull_failures == 0
+                    assert pep.decide(_alice(), _read()).is_permit()
+                pep.pull_now()
+            status = pep.status()
+            assert status.policy_revision == 2
+            assert status.sync_token == "p2"
+            assert status.last_error == ""
+            assert not pep.decide(_alice(), _read()).is_permit()
+            assert len(_warnings(caplog, "older policy set")) == 1
+            assert len(_warnings(caplog, "went back to policy revision 2")) == 1
+            # From here the server's numbering is followed as usual.
+            pep.pull_now()
+            assert stub.seen("/xacml/pep/policies")[-1].header("If-None-Match") == '"p2"'
+            _hold(stub, "p3", True, 3)
+            pep.pull_now()
+            assert pep.status().policy_revision == 3
+            assert pep.decide(_alice(), _read()).is_permit()
+        finally:
+            pep.close()
+
+
+def test_the_first_pull_is_a_full_pull_and_installs_whatever_revision_the_server_holds():
+    """A full pull (no sync token sent) is authoritative. This package's only
+    full pull is the first, so a PEP started against a restored server holds
+    the restored revision at once."""
+    with local_stub() as stub:
+        _hold(stub, "p2", False, 2)
+        pep = Pep.create(_config(stub, "rev-full"))
+        try:
+            pep.pull_now()
+            assert stub.seen("/xacml/pep/policies")[-1].header("If-None-Match") is None
+            assert pep.status().policy_revision == 2
+            assert pep.status().sync_token == "p2"
+            assert not pep.decide(_alice(), _read()).is_permit()
+        finally:
+            pep.close()
+
+
+def test_a_single_stale_answer_between_newer_ones_is_still_refused():
+    """The race guard holds: answers that go back but do not agree with each
+    other, or that a newer answer interrupts, never reach the count."""
+    with local_stub() as stub:
+        _hold(stub, "p5", True, 5)
+        pep = Pep.create(_config(stub, "rev-stale"))
+        try:
+            pep.pull_now()
+            stale = [
+                policy_answer("p3", [revised(orders_policy(False), 3)], 3),
+                policy_answer("p3", [revised(orders_policy(False), 3)], 3),
+                # A newer answer ends the run.
+                policy_answer("p7", [revised(orders_policy(True), 7)], 7),
+                policy_answer("p3", [revised(orders_policy(False), 3)], 3),
+                policy_answer("p3", [revised(orders_policy(False), 3)], 3),
+                # The same revision under another token is another run.
+                policy_answer("p3b", [revised(orders_policy(False), 3)], 3),
+                policy_answer("p3", [revised(orders_policy(False), 3)], 3),
+                # So is another lower revision.
+                policy_answer("p4", [revised(orders_policy(False), 4)], 4),
+                policy_answer("p3", [revised(orders_policy(False), 3)], 3),
+                policy_answer("p3", [revised(orders_policy(False), 3)], 3),
+            ]
+            with stub.script.lock:
+                stub.script.policy_answers.extend(stale)
+            for index in range(len(stale)):
+                pep.pull_now()
+                if index >= 2:
+                    assert pep.status().policy_revision == 7, "answer " + str(index)
+                    assert pep.status().sync_token == "p7", "answer " + str(index)
+                assert pep.decide(_alice(), _read()).is_permit(), "answer " + str(index)
+            # None of the stale answers took the PEP below what it holds.
+            assert pep.status().policy_revision == 7
+        finally:
+            pep.close()
+
+
+def test_a_304_with_a_lower_policy_revision_lowers_the_held_one_only_after_k(caplog):
+    """A memory-store server restarted with the same policies: the token is
+    the same, so every poll is a 304, now at a lower Policy-Revision."""
+    with local_stub() as stub:
+        _hold(stub, "p5", True, 5)
+        pep = Pep.create(_config(stub, "rev-304-lower"))
+        try:
+            pep.pull_now()
+            with stub.script.lock:
+                stub.script.policy_revision = 2
+            with caplog.at_level(logging.WARNING, logger="iya_pep"):
+                for _ in range(RESTORE_AGREEMENTS - 1):
+                    pep.pull_now()
+                    assert pep.status().policy_revision == 5
+                pep.pull_now()
+            assert pep.status().policy_revision == 2
+            assert pep.status().sync_token == "p5"
+            assert pep.status().pulls_changed == 1
+            assert pep.decide(_alice(), _read()).is_permit()
+            assert len(_warnings(caplog, "304 at policy revision 2")) == 1
+            assert len(_warnings(caplog, "went back to policy revision 2")) == 1
+            # The documents' old numbers are forgotten with the old
+            # numbering: the next change, at revision 3, is taken whole.
+            _hold(stub, "p3", False, 3)
+            pep.pull_now()
+            assert pep.status().policy_revision == 3
+            assert not pep.decide(_alice(), _read()).is_permit()
+        finally:
+            pep.close()
+
+
+def test_a_304_at_the_held_revision_ends_a_run_of_lower_ones():
+    with local_stub() as stub:
+        _hold(stub, "p5", True, 5)
+        pep = Pep.create(_config(stub, "rev-304-run"))
+        try:
+            pep.pull_now()
+            lower = Scripted(304, None, [("ETag", '"p5"'), ("Policy-Revision", "2")])
+            level = Scripted(304, None, [("ETag", '"p5"'), ("Policy-Revision", "5")])
+            with stub.script.lock:
+                stub.script.policy_answers.extend([lower, lower, level, lower, lower])
+            for _ in range(5):
+                pep.pull_now()
+                assert pep.status().policy_revision == 5
+        finally:
+            pep.close()
+
+
+def test_a_server_numbering_only_documents_is_followed_back_after_k_agreeing_answers():
+    """Per-document revisions are checked without a top-level one: an older
+    copy is kept, and the held token with it so the question is asked again,
+    until RESTORE_AGREEMENTS answers agree that the server went back."""
+    with local_stub() as stub:
+        with stub.script.lock:
+            stub.script.policy_answers.append(policy_answer("p5", [revised(orders_policy(True), 5)], None))
+        pep = Pep.create(_config(stub, "rev-documents-back"))
+        try:
+            pep.pull_now()
+            assert pep.status().policy_revision is None
+            assert pep.decide(_alice(), _read()).is_permit()
+            with stub.script.lock:
+                for _ in range(RESTORE_AGREEMENTS):
+                    stub.script.policy_answers.append(policy_answer("p2", [revised(orders_policy(False), 2)], None))
+            for _ in range(RESTORE_AGREEMENTS - 1):
+                pep.pull_now()
+                assert pep.status().sync_token == "p5"
+                assert pep.decide(_alice(), _read()).is_permit()
+            assert stub.seen("/xacml/pep/policies")[-1].header("If-None-Match") == '"p5"'
+            pep.pull_now()
+            assert pep.status().sync_token == "p2"
+            assert not pep.decide(_alice(), _read()).is_permit()
+        finally:
+            pep.close()
 
 
 # -- concurrency ----------------------------------------------------------------

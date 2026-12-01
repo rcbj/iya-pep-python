@@ -33,15 +33,42 @@ _SUBJECT_ID = "urn:oasis:names:tc:xacml:1.0:subject:subject-id"
 _SUBJECT_KIND = "urn:sts:xacml:subject-kind"
 MAX_DESIGNATORS = 50
 
+# How many answers in a row must agree on the same LOWER revision and the same
+# sync token before local mode believes the service went back (a database
+# restore, or a memory-store server restarting its numbering) and installs
+# that set. Pulls are serialised, so a node lagging behind another can leave
+# at most one stale answer between newer ones; three in a row that agree are
+# the service itself, and the held set would otherwise be enforced forever.
+RESTORE_AGREEMENTS = 3
+
+
+class Regression:
+    """Consecutive answers that went back: the lower revision they agree on,
+    the sync token they carry, and how many in a row have said so."""
+
+    def __init__(self, revision: int | None, token: str, count: int) -> None:
+        self.revision = revision
+        self.token = token
+        self.count = count
+
+    def agrees(self, revision: int | None, token: str) -> bool:
+        return self.revision == revision and self.token == token
+
 
 class Held:
     """What local mode holds: the compiled policies and the catalogue, their
     tokens, the repository revision of the set (None from a server that
-    sends none), and per document the copy held and its revision."""
+    sends none), per document the copy held and its revision, and the run of
+    answers that went back below it (None when the last answer did not).
+
+    The run lives here, on the set it is weighed against, so that counting
+    it and adopting a lowered revision happen in the same compare-and-set
+    as every other install."""
 
     def __init__(self, policies: Policies, catalogue: Catalogue, policy_token: str, catalogue_token: str,
                  subject_designators: list[Designator], revision: int | None = None,
-                 documents: dict[str, "HeldDocument"] | None = None) -> None:
+                 documents: dict[str, "HeldDocument"] | None = None,
+                 regression: Regression | None = None) -> None:
         self.policies = policies
         self.catalogue = catalogue
         self.policy_token = policy_token
@@ -49,14 +76,28 @@ class Held:
         self.subject_designators = subject_designators
         self.revision = revision
         self.documents: dict[str, HeldDocument] = {} if documents is None else documents
+        self.regression = regression
 
     def with_revision(self, revision: int) -> "Held":
         return Held(self.policies, self.catalogue, self.policy_token, self.catalogue_token,
                     self.subject_designators, revision, self.documents)
 
+    def with_regression(self, regression: Regression | None) -> "Held":
+        return Held(self.policies, self.catalogue, self.policy_token, self.catalogue_token,
+                    self.subject_designators, self.revision, self.documents, regression)
+
+    def lowered_to(self, revision: int) -> "Held":
+        """The same set at a lowered repository revision. The documents'
+        revisions came from the numbering the service left, so they are
+        forgotten rather than compared with the new one; the next set
+        names them again."""
+        documents = {key: HeldDocument(document.row, None) for key, document in self.documents.items()}
+        return Held(self.policies, self.catalogue, self.policy_token, self.catalogue_token,
+                    self.subject_designators, revision, documents)
+
     def with_catalogue(self, catalogue: Catalogue, catalogue_token: str) -> "Held":
         return Held(self.policies, catalogue, self.policy_token, catalogue_token,
-                    self.subject_designators, self.revision, self.documents)
+                    self.subject_designators, self.revision, self.documents, self.regression)
 
 
 class HeldDocument:
@@ -97,17 +138,22 @@ class Pull:
     held is what to install in place of that held set, or None to keep it.
     changed is true when the policies or the catalogue changed (a revision
     raised by a 304 alone is not a change). refused names an older set
-    that was discarded; retry_after_s is the delay a 503
+    that was discarded, and refusal_started says it is the first of a run
+    that agree (the one to log); adopted names a lowered revision taken
+    after RESTORE_AGREEMENTS of them. retry_after_s is the delay a 503
     asked for (None: poll as usual), and unavailable says the pull was one.
     """
 
     def __init__(self, changed: bool, held: Held | None, refused: str | None = None,
-                 unavailable: bool = False, retry_after_s: int | None = None) -> None:
+                 unavailable: bool = False, retry_after_s: int | None = None,
+                 refusal_started: bool = False, adopted: str | None = None) -> None:
         self.changed = changed
         self.held = held
         self.refused = refused
         self.unavailable = unavailable
         self.retry_after_s = retry_after_s
+        self.refusal_started = refusal_started
+        self.adopted = adopted
 
 
 class Made:
@@ -191,9 +237,21 @@ def settle(fetched: Fetched, held: Held | None) -> Pull:
     token without a new revision for a change that alters no decision (a
     description, an orphan mark), and refusing it would strand the PEP on a
     stale token. A 304's Policy-Revision raises the held
-    revision and never lowers it; each document keeps the copy with the
+    revision; each document keeps the copy with the
     highest revision seen. A server that sends no revision is followed by
     its token alone, as before revisions, and never lowers the one held.
+
+    The service's revision can go DOWN for real: a database restored from a
+    backup rolls the counter back with the policies, and a memory-store
+    server starts numbering again when it restarts. So:
+
+    - a full pull (one that sent no sync token) is authoritative: what it
+      answers is installed whatever its revision, and its revisions replace
+      the held ones;
+    - RESTORE_AGREEMENTS answers in a row that go back to the same revision
+      under the same token are the service, not a lagging node: the last of
+      them is installed as a full pull is, or, for a 304, the held revision
+      is lowered to it. Any other answer ends the run.
     """
     answer = fetched.policies
     if answer.kind == "unavailable":
@@ -202,42 +260,114 @@ def settle(fetched: Fetched, held: Held | None) -> Pull:
         raise PepException("policy", "the first pull did not answer a policy set and a catalogue")
 
     refused = None
+    refusal_started = False
+    adopted = None
     policies_held = held
     changed = False
-    if answer.kind == "set":
-        held_revision = None if held is None else held.revision
-        if held is not None and held_revision is not None and answer.revision is not None \
-                and answer.revision < held_revision:
-            refused = ("an older policy set (revision " + str(answer.revision) + ", below the "
-                       + str(held_revision) + " held) was discarded")
-        elif held is not None and answer.revision is not None and answer.revision == held_revision \
+    if answer.kind == "set" and (held is None or answer.asked_token is None):
+        # A full pull: nothing was asked about, so nothing is compared.
+        policies_held = _install(answer, held, authoritative=True)
+        changed = True
+    elif answer.kind == "set":
+        went_back = _went_back(answer, held)
+        if went_back is not None:
+            run = _run(held, answer.revision, answer.token)
+            if run.count >= RESTORE_AGREEMENTS:
+                policies_held = _install(answer, held, authoritative=True)
+                changed = True
+                adopted = ("the service went back to policy revision " + _shown(answer.revision)
+                           + " (from " + _shown(held.revision) + "), answered " + str(run.count)
+                           + " times in a row; its set is installed")
+            else:
+                refused = went_back
+                refusal_started = run.count == 1
+                if answer.revision is not None and held.revision is not None:
+                    policies_held = held.with_regression(run)
+                else:
+                    # A server sending per-document revisions only: the set
+                    # is taken with the newer copies held, and the held sync
+                    # token is kept so the next pull asks the same question
+                    # and the run can reach its count.
+                    policies_held = _install(answer, held, authoritative=False, keep_token=True)
+                    policies_held.regression = run
+                    changed = True
+        elif answer.revision is not None and answer.revision == held.revision \
                 and answer.token == held.policy_token:
-            pass
+            policies_held = held if held.regression is None else held.with_regression(None)
         else:
-            policies_held = _install(answer, held)
+            policies_held = _install(answer, held, authoritative=False)
             changed = True
-    elif answer.kind == "unchanged" and held is not None and answer.revision is not None \
-            and answer.asked_token == held.policy_token \
-            and (held.revision is None or answer.revision > held.revision):
-        # A 304 about the token held: the set did not move, and the
-        # repository is at this revision now. One about a token no longer
-        # held says nothing about the set that is.
-        policies_held = held.with_revision(answer.revision)
+    elif answer.kind == "unchanged" and held is not None and answer.asked_token == held.policy_token:
+        # A 304 about the token held: the set did not move. One about a
+        # token no longer held says nothing about the set that is.
+        if answer.revision is not None and held.revision is not None and answer.revision < held.revision:
+            run = _run(held, answer.revision, answer.asked_token or "")
+            if run.count >= RESTORE_AGREEMENTS:
+                policies_held = held.lowered_to(answer.revision)
+                adopted = ("the service went back to policy revision " + str(answer.revision)
+                           + " (from " + str(held.revision) + ") with the set unchanged, answered "
+                           + str(run.count) + " times in a row; the held revision is lowered")
+            else:
+                refused = ("a 304 at policy revision " + str(answer.revision) + ", below the "
+                           + str(held.revision) + " held, was not followed")
+                refusal_started = run.count == 1
+                policies_held = held.with_regression(run)
+        elif answer.revision is not None and (held.revision is None or answer.revision > held.revision):
+            policies_held = held.with_revision(answer.revision)
+        elif held.regression is not None:
+            policies_held = held.with_regression(None)
 
     out = policies_held
     if fetched.catalogue is not None:
         out = out.with_catalogue(fetched.catalogue, fetched.catalogue_token or "")
         changed = True
     if out is held:
-        return Pull(False, None, refused)
-    return Pull(changed, out, refused)
+        return Pull(False, None, refused, refusal_started=refusal_started, adopted=adopted)
+    return Pull(changed, out, refused, refusal_started=refusal_started, adopted=adopted)
 
 
-def _install(answer: PolicyAnswer, held: Held | None) -> Held:
+def _went_back(answer: PolicyAnswer, held: Held) -> str | None:
+    """Why a set is older than the one held, or None when it is not: its
+    revision is lower, or, from a server that numbers only the documents,
+    a document comes at a lower revision than the copy held."""
+    if answer.revision is not None and held.revision is not None:
+        if answer.revision < held.revision:
+            return ("an older policy set (revision " + str(answer.revision) + ", below the "
+                    + str(held.revision) + " held) was discarded")
+        return None
+    if answer.revision is not None:
+        return None
+    for key, _row, revision in answer.rows:
+        before = held.documents.get(key)
+        if before is not None and before.revision is not None and revision is not None \
+                and revision < before.revision:
+            return ("an older copy of policy " + key + " (revision " + str(revision) + ", below the "
+                    + str(before.revision) + " held) was not taken")
+    return None
+
+
+def _run(held: Held, revision: int | None, token: str) -> Regression:
+    """The run of answers that went back, with this one counted."""
+    before = held.regression
+    if before is not None and before.agrees(revision, token):
+        return Regression(revision, token, before.count + 1)
+    return Regression(revision, token, 1)
+
+
+def _shown(revision: int | None) -> str:
+    return "none" if revision is None else str(revision)
+
+
+def _install(answer: PolicyAnswer, held: Held | None, authoritative: bool, keep_token: bool = False) -> Held:
+    """The set to hold after this answer. Authoritative (a full pull, or a
+    run that went back), it is the server's set at the server's revisions;
+    otherwise each document keeps the copy with the higher revision and the
+    repository revision never goes down. keep_token keeps the held sync
+    token, so the next pull asks again."""
     documents: dict[str, HeldDocument] = {}
     rows: list[PolicyDocument] = []
     for key, row, revision in answer.rows:
-        before = None if held is None else held.documents.get(key)
+        before = None if held is None or authoritative else held.documents.get(key)
         kept = row
         highest = revision
         if before is not None and before.revision is not None:
@@ -256,11 +386,12 @@ def _install(answer: PolicyAnswer, held: Held | None) -> Held:
         raise PepException("policy", "the pulled set does not compile: " + str(error)) from None
     held_revision = None if held is None else held.revision
     revision = answer.revision
-    if revision is None or (held_revision is not None and held_revision > revision):
+    if not authoritative and (revision is None or (held_revision is not None and held_revision > revision)):
         revision = held_revision
     catalogue = None if held is None else held.catalogue
     catalogue_token = "" if held is None else held.catalogue_token
-    return Held(compiled, catalogue, answer.token or "", catalogue_token,
+    token = held.policy_token if keep_token and held is not None else (answer.token or "")
+    return Held(compiled, catalogue, token, catalogue_token,
                 compiled.designators(Names.ACCESS_SUBJECT), revision, documents)
 
 
