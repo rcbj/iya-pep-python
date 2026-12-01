@@ -85,22 +85,45 @@ def test_an_older_revision_after_a_newer_one_is_refused_and_the_held_set_kept(ca
             pep.close()
 
 
-def test_an_equal_revision_under_another_token_is_refused_and_logged_once(caplog):
+def test_an_equal_revision_under_another_token_is_installed_and_adopts_the_token(caplog):
+    """The service moves the token without a new revision for a description
+    change or an orphan mark: refusing it would strand the PEP on a stale
+    token."""
     with local_stub() as stub:
         _hold(stub, "p5", True, 5)
         pep = Pep.create(_config(stub, "rev-equal"))
         try:
             pep.pull_now()
+            _hold(stub, "p5-described", True, 5)
+            with caplog.at_level(logging.WARNING, logger="iya_pep"):
+                pep.pull_now()
+            status = pep.status()
+            assert status.sync_token == "p5-described"
+            assert status.policy_revision == 5
+            assert status.pulls_changed == 2
+            assert not [record for record in caplog.records if record.name == "iya_pep"]
+            assert pep.decide(_alice(), _read()).is_permit()
+            pep.pull_now()
+            assert stub.seen("/xacml/pep/policies")[-1].header("If-None-Match") == '"p5-described"'
+        finally:
+            pep.close()
+
+
+def test_an_older_revision_is_logged_once(caplog):
+    with local_stub() as stub:
+        _hold(stub, "p5", True, 5)
+        pep = Pep.create(_config(stub, "rev-once"))
+        try:
+            pep.pull_now()
             with stub.script.lock:
                 for _ in range(3):
-                    stub.script.policy_answers.append(policy_answer("p5-other", [revised(orders_policy(False), 5)], 5))
+                    stub.script.policy_answers.append(policy_answer("p4", [revised(orders_policy(False), 4)], 4))
             with caplog.at_level(logging.WARNING, logger="iya_pep"):
                 pep.pull_now()
                 pep.pull_now()
                 pep.pull_now()
             assert pep.status().sync_token == "p5"
-            assert pep.decide(_alice(), _read()).is_permit()
-            logged = [record for record in caplog.records if "under another token" in record.getMessage()]
+            logged = [record for record in caplog.records if "older policy set" in record.getMessage()]
             assert len(logged) == 1
         finally:
             pep.close()

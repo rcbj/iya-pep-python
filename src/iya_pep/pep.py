@@ -493,7 +493,7 @@ class Pep:
             self._timing.retry_at = time.monotonic_ns() + delay
 
     def _refused(self, why: str) -> None:
-        """An older or conflicting set was discarded and the held one kept.
+        """An older set was discarded and the held one kept.
         Not an error: logged once for each distinct refusal."""
         with self._held_lock:
             if why == self._refusal_logged:

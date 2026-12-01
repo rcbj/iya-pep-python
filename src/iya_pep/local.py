@@ -96,8 +96,8 @@ class Pull:
 
     held is what to install in place of that held set, or None to keep it.
     changed is true when the policies or the catalogue changed (a revision
-    raised by a 304 alone is not a change). refused names an older or
-    conflicting set that was discarded; retry_after_s is the delay a 503
+    raised by a 304 alone is not a change). refused names an older set
+    that was discarded; retry_after_s is the delay a 503
     asked for (None: poll as usual), and unavailable says the pull was one.
     """
 
@@ -186,8 +186,11 @@ def settle(fetched: Fetched, held: Held | None) -> Pull:
     anything. Pure, so a caller can weigh again against a newer held set.
 
     The rules (the repository revision, iya-sts #2352): a set whose revision
-    is lower than the one held is discarded, and so is one at the same
-    revision under another token; a 304's Policy-Revision raises the held
+    is lower than the one held is discarded. One at the same revision under
+    another token is installed and its token adopted: the service moves the
+    token without a new revision for a change that alters no decision (a
+    description, an orphan mark), and refusing it would strand the PEP on a
+    stale token. A 304's Policy-Revision raises the held
     revision and never lowers it; each document keeps the copy with the
     highest revision seen. A server that sends no revision is followed by
     its token alone, as before revisions, and never lowers the one held.
@@ -207,10 +210,6 @@ def settle(fetched: Fetched, held: Held | None) -> Pull:
                 and answer.revision < held_revision:
             refused = ("an older policy set (revision " + str(answer.revision) + ", below the "
                        + str(held_revision) + " held) was discarded")
-        elif held is not None and held_revision is not None and answer.revision == held_revision \
-                and answer.token != held.policy_token:
-            refused = ("a policy set at the held revision " + str(held_revision)
-                       + " under another token was discarded")
         elif held is not None and answer.revision is not None and answer.revision == held_revision \
                 and answer.token == held.policy_token:
             pass
