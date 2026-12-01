@@ -9,7 +9,22 @@ It is the shared PEP for the Python authentication libraries: [`oidc-caep-risc-p
 - **`central`:** every decision is an AuthZEN evaluation (`POST /access/v1/evaluation`) at iya-sts. An optional Permit cache (`permitCacheMs`, at most 60 s) is off by default.
 - **`local`:** a lightweight XACML 3.0 engine decides in process. It holds only the bound application's policies (`GET /xacml/pep/policies?scope=bound-application`) and the realm's AuthZEN catalogue. It refreshes them when a `pep-policies-changed` Shared Signals event arrives, at `fallbackPollMs` (5 minutes) otherwise, or at `pollIntervalMs` (15 s) when the host has no signal stream.
 
-Both modes take the same AuthZEN-shaped request and give the same answer. `local` maps an evaluation through the catalogue exactly as the service does, and its engine is held to the service's conformance corpus.
+Both modes take the same AuthZEN-shaped request and give the same answer.
+
+## Policy revisions (`local` mode)
+
+The service numbers every change to a realm's policy repository with a revision that only rises ([iya-sts #2352](https://github.com/rcbj/iya-sts/issues/2352)). The policy pull carries the repository's `revision`, a `revision` on each policy, and a `Policy-Revision` header on the 200 and on the 304. Two pulls can be answered by two nodes a moment apart, so the older answer can arrive second; `local` mode uses the revision to tell them apart.
+
+- **An older set is never installed.** A set whose `revision` is lower than the one held is discarded and the held set kept. This is not an error: it is logged once (logger `iya_pep`, warning), and `status().last_error` and `pull_failures` do not change. A set at the held revision under a different sync token IS installed and its token adopted, since the service moves the token without a new revision for a change that alters no decision (a description, an orphan mark).
+- **Each document keeps its highest revision.** If a newer set carries a copy of a policy older than the copy held, the held copy is kept.
+- **A 304 raises the held revision** to its `Policy-Revision` when that is higher, and never lowers it.
+- **A 503 `temporarily_unavailable`** (the service is still numbering a change) is not an error either. The held set is kept, and the worker pulls again after `Retry-After`, or at the next poll if that is sooner, and never within one second.
+- **The heartbeat reports `policyRevision`**, the revision held, or `null` when none is held. A PEP that reports one is current only when it holds the service's sync token and its revision.
+- **`status().policy_revision`** is the revision held, read only, or `None`.
+- **A server that sends no revision** is followed by its sync token alone, exactly as before; `policy_revision` stays `None` and the heartbeat reports `null`.
+- **The compare and the install are one step.** A pull weighs its answer against the set it read and installs it only if that set is still the one held (compare-and-set), weighing again otherwise. A poll and a `pep-policies-changed` refresh finishing in either order end on the newer set.
+
+`central` mode pulls no policies, so none of this applies to it: it holds no revision, its heartbeat sends no `policyRevision`, and its Permit cache is dropped on a `pep-policies-changed` event as before. `local` maps an evaluation through the catalogue exactly as the service does, and its engine is held to the service's conformance corpus.
 
 ## Use
 
@@ -85,7 +100,7 @@ A `None` thumbprint is not "different": treat it as a configuration error, so th
 
 - **One `Pep` is shared by every request thread.** `decide`, `decide_async`, `on_policy_event`, `set_event_stream`, `pull_now`, `status`, `key_thumbprint` and `reload_key` may be called from any number of threads at once, and `start`, `stop` and `close` may race them and each other.
 - **`start` and `stop` are serialised.** A `stop` racing a `start` ends with one worker or none, never two, and never hangs: each worker has a stop event of its own, and `stop` waits for it at most `5 s + 4 × timeoutMs`. A worker still inside a network call after that ends on its own once the call returns.
-- **One pull at a time.** The worker's pulls and `pull_now()` are serialised, so an older answer is never installed over a newer one.
+- **One pull at a time.** The worker's pulls and `pull_now()` are serialised, and the install is a compare-and-set on the repository revision, so an older answer is never installed over a newer one (see *Policy revisions*).
 - **A `Decision`, `Subject`, `Access` or `PepConfig` belongs to its caller.** The PEP copies what it caches. Do not change a `PepConfig` after `Pep.create`.
 - **`decide_async` runs on the event loop's default executor** (`asyncio.to_thread`), so the number of decisions in flight at once is bounded by that executor's thread count. A host that needs more sets its own with `loop.set_default_executor`.
 
@@ -97,7 +112,7 @@ A `None` thumbprint is not "different": treat it as a configuration error, so th
 
 Import `iya_pep`. The distribution name is `iya-pep`. Python 3.11.
 
-`Pep.create(config)` reads the configuration and the key and sends nothing. Token renewal is timed on the monotonic clock, so a wall-clock step neither expires a token early nor keeps one past its life. `start()` registers and pulls before it returns, then keeps a daemon thread. `stop()` ends that thread and sends queued decision records once more; it may be called from any thread, and races with `start()` are safe. `decide(subject, access)` returns a `Decision` and does not raise for a PEP failure. `on_policy_event(payload)` hands over a verified `pep-policies-changed` event; an event naming another PEP is ignored, and a matching event drops cached Permits and pulls. `set_event_stream(state)` tells the heartbeat what the host's signal stream can deliver (`EventStream.NONE`, `REQUESTED`, `EXCLUDED`, or `DOWN`). `pull_now()` pulls and waits. `status()` returns a `Status` with no secret. `key_thumbprint()` is the RFC 7638 thumbprint. `reload_key()` returns whether the key material changed. The package also exports `jwk_thumbprint(jwk)` and `pem_thumbprint(pem)`, the RFC 7638 thumbprints of a public JWK (EC, RSA or OKP) and of a PEM private key's public half, each `None` for a key it cannot read, so a library compares its own keys with the PEP's.
+`Pep.create(config)` reads the configuration and the key and sends nothing. Token renewal is timed on the monotonic clock, so a wall-clock step neither expires a token early nor keeps one past its life. `start()` registers and pulls before it returns, then keeps a daemon thread. `stop()` ends that thread and sends queued decision records once more; it may be called from any thread, and races with `start()` are safe. `decide(subject, access)` returns a `Decision` and does not raise for a PEP failure. `on_policy_event(payload)` hands over a verified `pep-policies-changed` event; an event naming another PEP is ignored, and a matching event drops cached Permits and pulls. `set_event_stream(state)` tells the heartbeat what the host's signal stream can deliver (`EventStream.NONE`, `REQUESTED`, `EXCLUDED`, or `DOWN`). `pull_now()` pulls and waits; an older set it is answered is discarded, and a 503 `temporarily_unavailable` keeps the held set, neither raising. `status()` returns a `Status` with no secret; in `local` mode its `sync_token` and `policy_revision` describe the set held. `key_thumbprint()` is the RFC 7638 thumbprint. `reload_key()` returns whether the key material changed. The package also exports `jwk_thumbprint(jwk)` and `pem_thumbprint(pem)`, the RFC 7638 thumbprints of a public JWK (EC, RSA or OKP) and of a PEM private key's public half, each `None` for a key it cannot read, so a library compares its own keys with the PEP's.
 
 `Decision.kind()` is `Kind.PERMIT`, `Kind.DENY`, or `Kind.UNAVAILABLE`. `http_status()` is 200 only for a Permit. `why()` explains a Deny or an Unavailable. `obligations()` and `advice()` are lists of `Obligation` (`id`, `kind`, `properties`) and are empty unless the decision is a Permit. `is_permit()` is the same test as the status.
 
@@ -109,7 +124,7 @@ Import `iya_pep`. The distribution name is `iya-pep`. Python 3.11.
 docker build --target test .
 ```
 
-`tests/test_concurrency.py` is the concurrency suite: barrier-started threads over many rounds for parallel decides for different subjects in both modes, a policy event and an outage during a central evaluation, concurrent pulls, `start`/`stop` races, and the bounded Permit cache.
+`tests/test_concurrency.py` is the concurrency suite: barrier-started threads over many rounds for parallel decides for different subjects in both modes, a policy event and an outage during a central evaluation, concurrent pulls, `start`/`stop` races, and the bounded Permit cache. `tests/test_revisions.py` holds the revision rules, with barrier-started pulls answered revisions N and N - 1 in either order over many rounds.
 
 Do not run pytest on the host. The image is `python:3.11-slim`.
 

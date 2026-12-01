@@ -35,19 +35,79 @@ MAX_DESIGNATORS = 50
 
 
 class Held:
+    """What local mode holds: the compiled policies and the catalogue, their
+    tokens, the repository revision of the set (None from a server that
+    sends none), and per document the copy held and its revision."""
+
     def __init__(self, policies: Policies, catalogue: Catalogue, policy_token: str, catalogue_token: str,
-                 subject_designators: list[Designator]) -> None:
+                 subject_designators: list[Designator], revision: int | None = None,
+                 documents: dict[str, "HeldDocument"] | None = None) -> None:
         self.policies = policies
         self.catalogue = catalogue
         self.policy_token = policy_token
         self.catalogue_token = catalogue_token
         self.subject_designators = subject_designators
+        self.revision = revision
+        self.documents: dict[str, HeldDocument] = {} if documents is None else documents
+
+    def with_revision(self, revision: int) -> "Held":
+        return Held(self.policies, self.catalogue, self.policy_token, self.catalogue_token,
+                    self.subject_designators, revision, self.documents)
+
+    def with_catalogue(self, catalogue: Catalogue, catalogue_token: str) -> "Held":
+        return Held(self.policies, catalogue, self.policy_token, catalogue_token,
+                    self.subject_designators, self.revision, self.documents)
+
+
+class HeldDocument:
+    """One policy row as pulled, and the highest revision seen for it (None
+    from a server that sends none)."""
+
+    def __init__(self, row: PolicyDocument, revision: int | None) -> None:
+        self.row = row
+        self.revision = revision
+
+
+class PolicyAnswer:
+    """What the policy pull answered, before it is weighed against what is
+    held. kind is "set" (a 200), "unchanged" (a 304) or "unavailable" (a
+    503 temporarily_unavailable)."""
+
+    def __init__(self, kind: str, asked_token: str | None) -> None:
+        self.kind = kind
+        self.asked_token = asked_token
+        self.token = ""
+        self.revision: int | None = None
+        self.rows: list[tuple[str, PolicyDocument, int | None]] = []
+        self.retry_after_s: int | None = None
+
+
+class Fetched:
+    """Both answers of one pull. catalogue is None when it did not change."""
+
+    def __init__(self, policies: PolicyAnswer, catalogue: Catalogue | None, catalogue_token: str) -> None:
+        self.policies = policies
+        self.catalogue = catalogue
+        self.catalogue_token = catalogue_token
 
 
 class Pull:
-    def __init__(self, changed: bool, held: Held | None) -> None:
+    """The outcome of weighing a Fetched against one held set.
+
+    held is what to install in place of that held set, or None to keep it.
+    changed is true when the policies or the catalogue changed (a revision
+    raised by a 304 alone is not a change). refused names an older set
+    that was discarded; retry_after_s is the delay a 503
+    asked for (None: poll as usual), and unavailable says the pull was one.
+    """
+
+    def __init__(self, changed: bool, held: Held | None, refused: str | None = None,
+                 unavailable: bool = False, retry_after_s: int | None = None) -> None:
         self.changed = changed
         self.held = held
+        self.refused = refused
+        self.unavailable = unavailable
+        self.retry_after_s = retry_after_s
 
 
 class Made:
@@ -65,23 +125,36 @@ class PipAnswers(Resolver):
         return None if found is None else list(found)
 
 
-def pull(credential, base: str, name: str, held: Held | None) -> Pull:
+def fetch(credential, base: str, name: str, held: Held | None) -> Fetched:
+    """Asks for the policies and the catalogue, conditionally on what is held.
+
+    It installs nothing: settle() weighs the answers against the set held
+    when the install happens, which may not be the one asked about.
+    """
     policies_url = base + "/xacml/pep/policies?scope=bound-application&pep=" + _form(name)
     catalogue_url = base + "/xacml/pep/authzen-catalogue"
-    policies_answer = credential.call(
-        Audience.PEP, "GET", policies_url, "application/json", _etag(None if held is None else held.policy_token), None
-    )
-    policy_rows = None
-    policy_token = None
+    asked = None if held is None else held.policy_token
+    policies_answer = credential.call(Audience.PEP, "GET", policies_url, "application/json", _etag(asked), None)
     if policies_answer.status == 304 and held is not None:
-        policy_rows = None
+        policies = PolicyAnswer("unchanged", asked)
+        policies.revision = _revision_header(policies_answer)
     elif policies_answer.status == 200:
         json = policies_answer.json()
         if not is_object(json):
             raise PepException("policy", "the policy pull is not JSON")
+        policies = PolicyAnswer("set", asked)
         sync = json.get("syncToken")
-        policy_token = sync if is_text(sync) else _unquote(policies_answer.etag)
-        policy_rows = _rows(json)
+        policies.token = sync if is_text(sync) else _unquote(policies_answer.etag)
+        policies.rows = _rows(json)
+        policies.revision = _revision_of(json.get("revision"))
+        if policies.revision is None:
+            policies.revision = _revision_header(policies_answer)
+    elif policies_answer.status == 503 and _error_of(policies_answer) == "temporarily_unavailable":
+        # The repository changed and its revision is still being assigned:
+        # nothing is wrong with what is held. Keep it and ask again soon.
+        policies = PolicyAnswer("unavailable", asked)
+        policies.retry_after_s = _retry_after(policies_answer)
+        return Fetched(policies, None, "")
     else:
         raise _refusal("the policy pull", policies_answer)
 
@@ -90,7 +163,7 @@ def pull(credential, base: str, name: str, held: Held | None) -> Pull:
         _etag(None if held is None else held.catalogue_token), None,
     )
     catalogue = None
-    catalogue_token = None
+    catalogue_token = ""
     if catalogue_answer.status == 304 and held is not None:
         catalogue = None
     elif catalogue_answer.status == 200:
@@ -105,26 +178,95 @@ def pull(credential, base: str, name: str, held: Held | None) -> Pull:
             raise PepException("policy", "the catalogue was refused: " + refusal.code + " " + refusal.message) from None
     else:
         raise _refusal("the catalogue pull", catalogue_answer)
+    return Fetched(policies, catalogue, catalogue_token)
 
-    if policy_rows is None and catalogue is None:
-        return Pull(False, None)
-    if policy_rows is not None:
-        try:
-            compiled = Policies.compile(policy_rows)
-        except CompileException as error:
-            raise PepException("policy", "the pulled set does not compile: " + str(error)) from None
-        kept_policy_token = policy_token or ""
-    else:
-        compiled = held.policies
-        kept_policy_token = held.policy_token
-    if catalogue is not None:
-        kept_catalogue = catalogue
-        kept_catalogue_token = catalogue_token or ""
-    else:
-        kept_catalogue = held.catalogue
-        kept_catalogue_token = held.catalogue_token
-    return Pull(True, Held(compiled, kept_catalogue, kept_policy_token, kept_catalogue_token,
-                           compiled.designators(Names.ACCESS_SUBJECT)))
+
+def settle(fetched: Fetched, held: Held | None) -> Pull:
+    """Weighs a pull's answers against one held set: what to install, if
+    anything. Pure, so a caller can weigh again against a newer held set.
+
+    The rules (the repository revision, iya-sts #2352): a set whose revision
+    is lower than the one held is discarded. One at the same revision under
+    another token is installed and its token adopted: the service moves the
+    token without a new revision for a change that alters no decision (a
+    description, an orphan mark), and refusing it would strand the PEP on a
+    stale token. A 304's Policy-Revision raises the held
+    revision and never lowers it; each document keeps the copy with the
+    highest revision seen. A server that sends no revision is followed by
+    its token alone, as before revisions, and never lowers the one held.
+    """
+    answer = fetched.policies
+    if answer.kind == "unavailable":
+        return Pull(False, None, unavailable=True, retry_after_s=answer.retry_after_s)
+    if held is None and (answer.kind != "set" or fetched.catalogue is None):
+        raise PepException("policy", "the first pull did not answer a policy set and a catalogue")
+
+    refused = None
+    policies_held = held
+    changed = False
+    if answer.kind == "set":
+        held_revision = None if held is None else held.revision
+        if held is not None and held_revision is not None and answer.revision is not None \
+                and answer.revision < held_revision:
+            refused = ("an older policy set (revision " + str(answer.revision) + ", below the "
+                       + str(held_revision) + " held) was discarded")
+        elif held is not None and answer.revision is not None and answer.revision == held_revision \
+                and answer.token == held.policy_token:
+            pass
+        else:
+            policies_held = _install(answer, held)
+            changed = True
+    elif answer.kind == "unchanged" and held is not None and answer.revision is not None \
+            and answer.asked_token == held.policy_token \
+            and (held.revision is None or answer.revision > held.revision):
+        # A 304 about the token held: the set did not move, and the
+        # repository is at this revision now. One about a token no longer
+        # held says nothing about the set that is.
+        policies_held = held.with_revision(answer.revision)
+
+    out = policies_held
+    if fetched.catalogue is not None:
+        out = out.with_catalogue(fetched.catalogue, fetched.catalogue_token or "")
+        changed = True
+    if out is held:
+        return Pull(False, None, refused)
+    return Pull(changed, out, refused)
+
+
+def _install(answer: PolicyAnswer, held: Held | None) -> Held:
+    documents: dict[str, HeldDocument] = {}
+    rows: list[PolicyDocument] = []
+    for key, row, revision in answer.rows:
+        before = None if held is None else held.documents.get(key)
+        kept = row
+        highest = revision
+        if before is not None and before.revision is not None:
+            if revision is not None and revision < before.revision:
+                # An older copy of this document: keep the newer one held,
+                # with the root flag this set gives it.
+                kept = PolicyDocument(before.row.policy_id, before.row.kind, before.row.version, row.is_root,
+                                      before.row.document)
+            if revision is None or revision < before.revision:
+                highest = before.revision
+        documents[key] = HeldDocument(kept, highest)
+        rows.append(kept)
+    try:
+        compiled = Policies.compile(rows)
+    except CompileException as error:
+        raise PepException("policy", "the pulled set does not compile: " + str(error)) from None
+    held_revision = None if held is None else held.revision
+    revision = answer.revision
+    if revision is None or (held_revision is not None and held_revision > revision):
+        revision = held_revision
+    catalogue = None if held is None else held.catalogue
+    catalogue_token = "" if held is None else held.catalogue_token
+    return Held(compiled, catalogue, answer.token or "", catalogue_token,
+                compiled.designators(Names.ACCESS_SUBJECT), revision, documents)
+
+
+def pull(credential, base: str, name: str, held: Held | None) -> Pull:
+    """fetch() and settle() against the same held set."""
+    return settle(fetch(credential, base, name, held), held)
 
 
 def decide(credential, base: str, held: Held, body, trusted: Trusted, subject_id: str | None,
@@ -239,24 +381,71 @@ def _advice_of(advice) -> Obligation:
     return Obligation(obligation_id, obligation_id, properties)
 
 
-def _rows(json: dict) -> list[PolicyDocument]:
+def _rows(json: dict) -> list[tuple[str, PolicyDocument, int | None]]:
     listed = json.get("policies")
     if not is_array(listed):
         raise PepException("policy", "the policy pull has no policies array")
     rows = []
     for row in listed:
-        rows.append(PolicyDocument(
+        document = PolicyDocument(
             _text(row, "policyId"),
             _text(row, "kind"),
             _text(row, "version"),
             is_object(row) and is_bool(row.get("isRoot")) and row.get("isRoot") is True,
             _text(row, "document"),
-        ))
-    roots = sum(1 for row in rows if row.is_root)
+        )
+        key = _text(row, "name") or document.policy_id
+        rows.append((key, document, _revision_of(row.get("revision")) if is_object(row) else None))
+    roots = sum(1 for _, row, _ in rows if row.is_root)
     if roots != 1:
         note = _text(json, "rootNote")
         raise PepException("policy", ("the pulled set has no single root policy " + note).rstrip())
     return rows
+
+
+_MAX_REVISION = 2**53 - 1
+_MAX_RETRY_AFTER_S = 86_400
+
+
+def _revision_of(value) -> int | None:
+    """A revision: a non-negative integer of at most 2^53 - 1. Anything else
+    is no revision, as from a server that sends none."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0 or value > _MAX_REVISION:
+        return None
+    return value
+
+
+def _revision_header(answer) -> int | None:
+    text = answer.header("Policy-Revision") if hasattr(answer, "header") else None
+    if text is None:
+        return None
+    text = text.strip()
+    if not text.isdigit() or not text.isascii() or len(text) > 16:
+        return None
+    return _revision_of(int(text))
+
+
+def _retry_after(answer) -> int | None:
+    """Retry-After in seconds; an HTTP date or anything unreadable is None."""
+    text = answer.header("Retry-After") if hasattr(answer, "header") else None
+    if text is None:
+        return None
+    text = text.strip()
+    if not text.isdigit() or not text.isascii() or len(text) > 9:
+        return None
+    return min(int(text), _MAX_RETRY_AFTER_S)
+
+
+def _error_of(answer) -> str:
+    try:
+        json = answer.json()
+    except Exception:
+        return ""
+    if is_object(json) and is_text(json.get("error")):
+        return json.get("error")
+    return ""
 
 
 def _refusal(what: str, answer) -> PepException:

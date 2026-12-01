@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from datetime import datetime, timezone
@@ -19,7 +20,7 @@ from iya_pep.errors import PepException
 from iya_pep.events import EventStream
 from iya_pep.http import USER_AGENT, Body, HttpClient
 from iya_pep.jsonutil import dumps, is_array, is_bool, is_object, is_text
-from iya_pep.local import Held, decide as local_decide, pull as local_pull
+from iya_pep.local import Held, decide as local_decide, fetch as local_fetch, settle as local_settle
 from iya_pep.mode import Mode
 from iya_pep.obligation import Obligation
 from iya_pep.permit_cache import PermitCache
@@ -34,6 +35,9 @@ _RECORDS_NS = 5_000_000_000
 _KEY_CHECK_NS = 30_000_000_000
 _TICK_NS = 1_000_000_000
 _REGISTER_FIRST_NS = 2_000_000_000
+_RETRY_FLOOR_NS = 1_000_000_000
+
+_log = logging.getLogger("iya_pep")
 
 
 class Pep:
@@ -58,8 +62,14 @@ class Pep:
         self._subject_roots: set[str] = set()
         self._identity_lock = threading.Lock()
         self._identity = ""
+        # _held is replaced, never changed in place. A pull installs by
+        # compare-and-set under _held_lock: it weighs its answer against the
+        # set it read, and installs only if that set is still the one held,
+        # weighing again otherwise. So the revision compare and the install
+        # are one step, whichever pull finishes first.
         self._held_lock = threading.Lock()
         self._held: Held | None = None
+        self._refusal_logged = ""
         # One pull at a time, the worker's and pull_now()'s alike, so a pull
         # that started earlier can never install its older answer over a
         # newer one.
@@ -218,6 +228,7 @@ class Pep:
         holds_policy = current is not None
         policy_count = 0 if current is None else current.policies.size()
         sync_token = "" if current is None else current.policy_token
+        policy_revision = None if current is None else current.revision
         if current is not None:
             catalogue = current.catalogue_token
             roots = set()
@@ -241,6 +252,7 @@ class Pep:
         status.holds_policy = holds_policy
         status.policy_count = policy_count
         status.sync_token = sync_token
+        status.policy_revision = policy_revision
         status.decisions = decisions
         status.allowed = self._counters.get("allowed")
         status.refused = self._counters.get("refused")
@@ -325,6 +337,11 @@ class Pep:
             period = self._poll_period_ns()
             if next_pull > now + period:
                 next_pull = now + period
+            with self._timing_lock:
+                retry_at = self._timing.retry_at
+                self._timing.retry_at = None
+            if retry_at is not None and retry_at < next_pull:
+                next_pull = retry_at
             pull_due = pull_asked or now >= next_pull
             if now >= next_heartbeat:
                 next_heartbeat = now + self._config.heartbeat_interval_ms * 1_000_000
@@ -406,6 +423,10 @@ class Pep:
             if self._held is not None:
                 body["syncToken"] = self._held.policy_token
                 body["policyCount"] = self._held.policies.size()
+            if self._config.mode is Mode.LOCAL:
+                # The repository revision held, or null for none: a PEP that
+                # reports one is current only at the token AND the revision.
+                body["policyRevision"] = None if self._held is None else self._held.revision
         body["decisions"] = self._counters.get("decisions")
         body["allowed"] = self._counters.get("allowed")
         body["refused"] = self._counters.get("refused") + self._counters.get("unavailable")
@@ -439,11 +460,20 @@ class Pep:
         if self._config.mode is Mode.LOCAL:
             with self._held_lock:
                 current = self._held
-            fresh = local_pull(self._credential, self._config.base(), self._config.name, current)
-            if fresh.held is not None:
+            fetched = local_fetch(self._credential, self._config.base(), self._config.name, current)
+            while True:
+                weighed = local_settle(fetched, current)
                 with self._held_lock:
-                    self._held = fresh.held
-            return fresh.changed
+                    if self._held is current:
+                        if weighed.held is not None:
+                            self._held = weighed.held
+                        break
+                    current = self._held
+            if weighed.unavailable:
+                self._retry_soon(weighed.retry_after_s)
+            if weighed.refused:
+                self._refused(weighed.refused)
+            return weighed.changed
         with self._roots_lock:
             token = self._catalogue_token
         fresh_roots = pull_subject_roots(self._credential, self._config.base(), token)
@@ -452,6 +482,24 @@ class Pep:
                 self._catalogue_token = fresh_roots.token
                 self._subject_roots = fresh_roots.roots
         return fresh_roots is not None
+
+    def _retry_soon(self, retry_after_s: int | None) -> None:
+        """A 503 temporarily_unavailable: pull again after Retry-After, or at
+        the next poll if that is sooner, and never within a second."""
+        period = self._poll_period_ns()
+        delay = period if retry_after_s is None else min(retry_after_s * 1_000_000_000, period)
+        delay = max(delay, _RETRY_FLOOR_NS)
+        with self._timing_lock:
+            self._timing.retry_at = time.monotonic_ns() + delay
+
+    def _refused(self, why: str) -> None:
+        """An older set was discarded and the held one kept.
+        Not an error: logged once for each distinct refusal."""
+        with self._held_lock:
+            if why == self._refusal_logged:
+                return
+            self._refusal_logged = why
+        _log.warning("iya-pep %s: %s; the held set is kept", self._config.name, why)
 
     def _pull_counted(self) -> bool:
         with self._pull_lock:
@@ -677,6 +725,7 @@ class _Timing:
         self.next_pull = None
         self.last_heartbeat = None
         self.next_heartbeat = None
+        self.retry_at = None
         self.last_event = None
 
 

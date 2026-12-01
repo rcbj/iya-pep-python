@@ -16,6 +16,7 @@ class Status:
         self.holds_policy = False
         self.policy_count = 0
         self.sync_token = ""
+        self.policy_revision = None
         self.decisions = 0
         self.allowed = 0
         self.refused = 0

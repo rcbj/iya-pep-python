@@ -110,6 +110,12 @@ class Script:
         self.heartbeat_current = True
         self.policies: list = []
         self.policy_token = "p1"
+        # The repository revision, as iya-sts #2352 sends it: None is a
+        # server from before revisions, which sends none.
+        self.policy_revision: int | None = None
+        # Answers to the policy pull taken before the script's own, one per
+        # pull: a lagging node, a 503 while a revision is being assigned.
+        self.policy_answers: deque[Scripted] = deque()
         self.catalogue_rows: list = []
         self.catalogue_token = "c1"
         self.obligations_profile = False
@@ -147,18 +153,21 @@ class Script:
                 "action": "",
             })
         if request.method == "GET" and path == "/xacml/pep/policies":
+            if self.policy_answers:
+                scripted = self.policy_answers.popleft()
+                if scripted.status == 304:
+                    return 304, "", list(scripted.headers)
+                code, text, headers = _json(scripted.status, scripted.body)
+                headers.extend(scripted.headers)
+                return code, text, headers
             etag = '"' + self.policy_token + '"'
+            revised = [] if self.policy_revision is None else [("Policy-Revision", str(self.policy_revision))]
             if etag == request.header("If-None-Match"):
-                return 304, "", [("ETag", etag)]
-            body = {
-                "syncToken": self.policy_token,
-                "root": "root",
-                "policies": list(self.policies),
-                "withheld": [],
-                "note": "",
-            }
+                return 304, "", [("ETag", etag)] + revised
+            body = policy_set(self.policy_token, self.policies, self.policy_revision)
             status, text, headers = _json(200, body)
             headers.append(("ETag", etag))
+            headers.extend(revised)
             return status, text, headers
         if request.method == "GET" and path == "/xacml/pep/authzen-catalogue":
             etag = '"' + self.catalogue_token + '"'
@@ -208,6 +217,30 @@ class Script:
                     last = seq
             return _json(200, {"acknowledged": last, "recorded": 1, "duplicates": 0, "ignored": 0, "recording": True})
         return _json(404, {"error": "not_found"})
+
+
+def policy_set(token: str, policies: list, revision: int | None) -> dict:
+    """The body of a 200 to the policy pull; revision None is a server from
+    before revisions."""
+    body = {
+        "syncToken": token,
+        "root": "root",
+        "policies": list(policies),
+        "withheld": [],
+        "note": "",
+    }
+    if revision is not None:
+        body["revision"] = revision
+    return body
+
+
+def policy_answer(token: str, policies: list, revision: int | None) -> Scripted:
+    """A scripted 200 to the policy pull, with the ETag and Policy-Revision
+    headers a server sends."""
+    headers = [("ETag", '"' + token + '"')]
+    if revision is not None:
+        headers.append(("Policy-Revision", str(revision)))
+    return Scripted(200, policy_set(token, policies, revision), headers)
 
 
 def _json(status: int, value) -> tuple[int, str, list[tuple[str, str]]]:
@@ -339,6 +372,13 @@ def caller_policy(caller: str) -> dict:
         + '" MustBePresent="false"/></Apply></Condition></Rule></Policy>'
     )
     return _policy("caller", document)
+
+
+def revised(row: dict, revision: int) -> dict:
+    """A policy row carrying the revision at which it last changed."""
+    out = dict(row)
+    out["revision"] = revision
+    return out
 
 
 def _policy(policy_id: str, document: str) -> dict:
