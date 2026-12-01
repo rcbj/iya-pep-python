@@ -69,7 +69,6 @@ class Pep:
         # are one step, whichever pull finishes first.
         self._held_lock = threading.Lock()
         self._held: Held | None = None
-        self._refusal_logged = ""
         # One pull at a time, the worker's and pull_now()'s alike, so a pull
         # that started earlier can never install its older answer over a
         # newer one.
@@ -471,8 +470,10 @@ class Pep:
                     current = self._held
             if weighed.unavailable:
                 self._retry_soon(weighed.retry_after_s)
-            if weighed.refused:
+            if weighed.refusal_started:
                 self._refused(weighed.refused)
+            if weighed.adopted:
+                _log.warning("iya-pep %s: %s", self._config.name, weighed.adopted)
             return weighed.changed
         with self._roots_lock:
             token = self._catalogue_token
@@ -493,12 +494,9 @@ class Pep:
             self._timing.retry_at = time.monotonic_ns() + delay
 
     def _refused(self, why: str) -> None:
-        """An older set was discarded and the held one kept.
-        Not an error: logged once for each distinct refusal."""
-        with self._held_lock:
-            if why == self._refusal_logged:
-                return
-            self._refusal_logged = why
+        """An older set was discarded and the held one kept. Not an error:
+        logged when a run of answers going back to one revision and token
+        starts, not on every poll of it."""
         _log.warning("iya-pep %s: %s; the held set is kept", self._config.name, why)
 
     def _pull_counted(self) -> bool:
