@@ -9,4 +9,9 @@ The shared embedded PEP package (`iya-pep`, import `iya_pep`) for the Python aut
 - **The engine's public types are a contract** with `local` and `authzen` (`iya_pep.engine`).
 - **Tests run in the container:** `docker build --target test .`. Do not run pytest on the host. Python is 3.11. The image is `python:3.11-slim`.
 - **Commits:** author `rcbjBlueMars <9321971+rcbjBlueMars@users.noreply.github.com>`, no Co-Authored-By trailer.
-- **Branches:** work lands on `develop`. Do not create or push `main`. There is no publish workflow yet.
+- **Branches:** work lands on `develop` through pull requests. `main` is the released branch, and merging to it publishes, so do that only when a release is intended.
+- **Releasing:** when `Tests` passes on a pull request merged into `main`, `.github/workflows/publish.yml` runs `.github/scripts/release_decision.py`: the version is `VERSION` when that is ahead of PyPI, otherwise one patch above the highest published version if `src` or `pyproject.toml` changed since the last tag, otherwise nothing is released. It stamps the version into `pyproject.toml`, builds and checks the distributions, uploads them to PyPI through `pypa/gh-action-pypi-publish` (trusted publishing, the `pypi` environment), and creates the `vX.Y.Z` tag and GitHub Release. A direct push to `main` publishes nothing. `iya-pep` `0.1.0` was published on 2026-12-02.
+
+## Notes another agent kept about this repository
+
+On rcbj's workstation the Grok agent records what it learns about this repository outside the repository: topic files under `~/.grok/memory-v2/` (the iya-sts and id-proto-debugger workspaces hold most of the library and iya-pep notes) and the full text of its sessions in `~/.grok/sessions/session_search.sqlite` (table `session_docs`). Before deciding something was never recorded, search them: `grep -ril TERM ~/.grok/memory-v2/workspaces/*/topics ~/.grok/memory-v2/global/topics`. They may be out of date; check what they say against this repository.
